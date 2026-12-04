@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>TV</title>
+<style>
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; cursor: none; }
+#stage { position: fixed; inset: 0; background: #000; }
+.layer { position: absolute; inset: 0; opacity: 0; transition-property: opacity; transition-timing-function: ease; }
+.layer.on { opacity: 1; }
+.layer video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+.layer img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.layer iframe, .layer .yt { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
+#msg { position: fixed; left: 50%; bottom: 6vh; transform: translateX(-50%); max-width: 80vw; padding: 1.2vh 2vw; border-radius: 1vh; background: rgba(0,0,0,.75); color: #ddd; font: 2.4vh/1.5 "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; text-align: center; }
+#msg.big { bottom: auto; top: 50%; transform: translate(-50%, -50%); font-size: 3.6vh; color: #fff; background: #122EF9; }
+</style>
+
+</head>
+<body>
+<div id="stage">
+  <div class="layer" id="layerA"></div>
+  <div class="layer" id="layerB"></div>
+</div>
+<div id="msg" hidden></div>
+<script>
+const S = {
+  tv: '', key: '', api: '', items: [], pending: null, ver: '', idx: -1, idle: true,
+  conf: { poll: 1, fade: 0.8 }, cache: {}, front: 'A', token: 0, timer: 0,
+  current: '', shownKey: '', failRun: 0, bigErr: false, resetDay: '', ytOf: { A: null, B: null }, ytApi: null,
+  urlOf: { A: '', B: '' }, vids: {}, dlWant: [], dlBusy: false, dlNote: '', dlErr: '', dbp: null,
+};
+const $ = id => document.getElementById(id);
+const layer = n => $('layer' + n);
+const other = n => (n === 'A' ? 'B' : 'A');
+const today = () => { const d = new Date(); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
+
+const API_RE = /^https:\/\/script\.google\.com\/(?:a\/macros\/[^/]+|macros)\/s\/[\w-]+\/exec$/;
+const inScript = () => !!(window.google && google.script && google.script.run);
+
+function call(fn) {
+  const args = [].slice.call(arguments, 1);
+  if (!inScript()) {
+    return fetch(S.api + '?op=' + encodeURIComponent(fn) + '&a=' + encodeURIComponent(JSON.stringify(args)), { cache: 'no-store' })
+      .then(r => { if (!r.ok) throw new Error('응답 ' + r.status); return r.json(); });
+  }
+  return new Promise((ok, no) => {
+    const r = google.script.run.withSuccessHandler(ok).withFailureHandler(no);
+    r[fn].apply(r, args);
+  });
+}
+
+function say(text, big) {
+  const m = $('msg');
+  S.bigErr = !!(text && big);
+  if (!text) { m.hidden = true; return; }
+  m.textContent = text;
+  m.className = big ? 'big' : '';
+  m.hidden = false;
+}
+
+function boot() {
+  S.resetDay = today();
+  const start = q => {
+    S.tv = String(q.tv || '').trim();
+    S.key = String(q.k || '').trim();
+    S.api = String(q.api || '').trim();
+    if (!S.tv || !S.key) { say('시트 TV 탭의 "TV 주소"를 그대로 여세요.', true); return; }
+    if (!inScript() && !API_RE.test(S.api)) { say('주소의 api 값이 Apps Script 웹 앱 주소가 아닙니다. 시트 TV 탭의 "TV 주소"를 그대로 여세요.', true); return; }
+    poll();
+  };
+  if (inScript()) google.script.url.getLocation(loc => start(loc.parameter || {}));
+  else { const q = {}; new URLSearchParams(location.search).forEach((v, k) => { q[k] = v; }); start(q); }
+}
+
+async function poll() {
+  dailyReset();
+  let force = false;
+  try {
+    const r = await call('getPlaylist', S.tv, S.key, [S.current, S.dlNote, S.dlErr].filter(Boolean).join(' · '), screen.width + 'x' + screen.height);
+    if (!r.ok) {
+      say(r.error, true);
+      if (S.ver !== 'error') { S.ver = 'error'; S.pending = []; force = true; }
+    } else {
+      if (S.bigErr) say('');
+      S.conf = r.conf;
+      if (r.reload) { S.cache = {}; S.ver = ''; force = true; }
+      if (r.ver !== S.ver) { S.ver = r.ver; S.pending = r.items; prune(r.items); queueVideos(r.items); }
+    }
+  } catch (e) {
+    if (!S.items.length) say('시트에 연결하지 못했습니다. 인터넷을 확인해 주세요. 1분 뒤 다시 시도합니다.');
+  }
+  if (force) { S.idx = -1; next(); }
+  else if (S.idle && S.pending) next();
+  setTimeout(poll, Math.max(0.5, S.conf.poll) * 60000);
+}
+
+function dailyReset() {
+  const d = new Date();
+  if (d.getHours() === 4 && S.resetDay !== today()) {
+    S.resetDay = today();
+    S.cache = {};
+    S.ver = '';
+  }
+}
+
+function prune(items) {
+  const keep = {};
+  items.forEach(it => { keep[it.key] = 1; });
+  Object.keys(S.cache).forEach(k => { if (!keep[k]) delete S.cache[k]; });
+  Object.keys(S.vids).forEach(k => { if (!keep[k]) delete S.vids[k]; });
+  S.dlWant = S.dlWant.filter(it => keep[it.key]);
+  idb('readwrite', st => { const q = st.getAllKeys(); q.onsuccess = () => q.result.forEach(k => { if (!keep[k]) st.delete(k); }); return null; }).catch(() => {});
+}
+
+function next() {
+  clearTimeout(S.timer);
+  S.timer = 0;
+  if (S.pending) { S.items = S.pending; S.pending = null; S.idx = -1; S.failRun = 0; }
+  if (!S.items.length) {
+    S.idle = true;
+    S.token++;
+    clearLayer('A'); clearLayer('B');
+    S.current = ''; S.shownKey = '';
+    if (!S.bigErr) say('재생할 항목이 없습니다 · ' + S.tv);
+    return;
+  }
+  S.idle = false;
+  if (!S.bigErr) say('');
+  S.idx = (S.idx + 1) % S.items.length;
+  const it = S.items[S.idx];
+  if (S.items.length === 1 && it.kind !== 'youtube' && it.key === S.shownKey) {
+    S.timer = setTimeout(next, it.sec * 1000);
+    return;
+  }
+  show(it);
+}
+
+function show(it) {
+  const t = ++S.token;
+  const back = other(S.front);
+  clearLayer(back);
+  if (it.kind === 'image') showImage(it, t, back);
+  else if (it.kind === 'web') showWeb(it, t, back);
+  else if (it.kind === 'youtube') showYoutube(it, t, back);
+  else if (it.kind === 'video') showVideo(it, t, back);
+  else fail(t);
+}
+
+function showImage(it, t, back) {
+  getImg(it).then(url => {
+    if (t !== S.token) return;
+    const img = new Image();
+    img.onload = () => {
+      if (t !== S.token) return;
+      layer(back).appendChild(img);
+      reveal(back, it);
+      S.timer = setTimeout(next, it.sec * 1000);
+      prefetch();
+    };
+    img.onerror = () => fail(t);
+    img.src = url;
+  }).catch(() => fail(t));
+}
+
+function showWeb(it, t, back) {
+  const f = document.createElement('iframe');
+  f.setAttribute('allow', 'autoplay; fullscreen');
+  let done = false;
+  const go = () => { if (done || t !== S.token) return; done = true; reveal(back, it); S.timer = setTimeout(next, it.sec * 1000); };
+  f.onload = go;
+  setTimeout(go, 4000);
+  f.src = it.src;
+  layer(back).appendChild(f);
+}
+
+function showYoutube(it, t, back) {
+  ytApi().then(() => {
+    if (t !== S.token) return;
+    const box = document.createElement('div');
+    box.className = 'yt';
+    layer(back).appendChild(box);
+    let started = false;
+    const guard = setTimeout(() => { if (!started) fail(t); }, 20000);
+    const p = new YT.Player(box, {
+      videoId: it.src,
+      width: '100%', height: '100%',
+      playerVars: { autoplay: 1, mute: 1, controls: 0, rel: 0, playsinline: 1, modestbranding: 1, iv_load_policy: 3, disablekb: 1, fs: 0 },
+      events: {
+        onReady: e => { e.target.mute(); e.target.playVideo(); },
+        onStateChange: e => {
+          if (t !== S.token) return;
+          if (e.data === YT.PlayerState.PLAYING && !started) {
+            started = true;
+            clearTimeout(guard);
+            reveal(back, it);
+            if (it.sec) S.timer = setTimeout(next, it.sec * 1000);
+          }
+          if (e.data === YT.PlayerState.ENDED) next();
+        },
+        onError: () => { clearTimeout(guard); fail(t); },
+      },
+    });
+    S.ytOf[back] = p;
+  }).catch(() => fail(t));
+}
+
+function showVideo(it, t, back) {
+  getVid(it.key).then(blob => {
+    if (t !== S.token) return;
+    if (!blob) { queueVideos([it]); fail(t); return; }
+    const v = document.createElement('video');
+    v.muted = true;
+    v.autoplay = true;
+    v.playsInline = true;
+    v.setAttribute('muted', '');
+    v.setAttribute('playsinline', '');
+    let started = false;
+    const guard = setTimeout(() => { if (!started) fail(t); }, 15000);
+    v.addEventListener('playing', () => {
+      if (t !== S.token || started) return;
+      started = true;
+      clearTimeout(guard);
+      reveal(back, it);
+      if (it.sec) S.timer = setTimeout(next, it.sec * 1000);
+    });
+    v.addEventListener('ended', () => { if (t === S.token) next(); });
+    v.addEventListener('error', () => { clearTimeout(guard); fail(t); });
+    S.urlOf[back] = URL.createObjectURL(blob);
+    v.src = S.urlOf[back];
+    layer(back).appendChild(v);
+    const p = v.play();
+    if (p && p.catch) p.catch(() => {});
+  }).catch(() => fail(t));
+}
+
+function queueVideos(items) {
+  items.forEach(it => { if (it.kind === 'video' && !S.dlWant.some(x => x.key === it.key)) S.dlWant.push(it); });
+  pump();
+}
+
+async function pump() {
+  if (S.dlBusy) return;
+  S.dlBusy = true;
+  try {
+    while (S.dlWant.length) {
+      const it = S.dlWant[0];
+      try {
+        if (!(await getVid(it.key))) {
+          await download(it);
+          S.dlErr = '';
+          if (S.failRun > 0 || S.idle) { S.failRun = 0; next(); }
+        }
+      } catch (e) {
+        S.dlErr = '영상 받기 실패(' + it.label + '): ' + String((e && e.message) || e).slice(0, 80);
+        setTimeout(() => queueVideos([it]), 60000);
+      }
+      S.dlWant = S.dlWant.filter(x => x.key !== it.key);
+    }
+  } finally {
+    S.dlBusy = false;
+    S.dlNote = '';
+  }
+}
+
+async function download(it) {
+  const parts = [];
+  let pos = 0;
+  let total = it.size || 1;
+  while (pos < total) {
+    const r = await call('getVideoChunk', S.tv, S.key, it.src, pos);
+    if (!r.ok) throw new Error(r.error);
+    const bin = atob(r.data);
+    if (!bin.length) throw new Error('빈 조각');
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    parts.push(arr);
+    pos += arr.length;
+    total = r.total || total;
+    S.dlNote = '영상 받는 중 ' + it.label + ' ' + Math.min(100, Math.round(pos / total * 100)) + '%';
+  }
+  await putVid(it.key, new Blob(parts, { type: it.mime || 'video/mp4' }));
+}
+
+function db() {
+  if (S.dbp) return S.dbp;
+  S.dbp = new Promise((ok, no) => {
+    try {
+      const q = indexedDB.open('mongtteul-tv', 1);
+      q.onupgradeneeded = () => q.result.createObjectStore('v');
+      q.onsuccess = () => ok(q.result);
+      q.onerror = () => no(q.error);
+    } catch (e) { no(e); }
+  });
+  S.dbp.catch(() => {});
+  return S.dbp;
+}
+
+function idb(mode, fn) {
+  return db().then(d => new Promise((ok, no) => {
+    const tx = d.transaction('v', mode);
+    const q = fn(tx.objectStore('v'));
+    tx.oncomplete = () => ok(q ? q.result : undefined);
+    tx.onerror = () => no(tx.error);
+    tx.onabort = () => no(tx.error);
+  }));
+}
+
+function getVid(key) {
+  if (S.vids[key]) return Promise.resolve(S.vids[key]);
+  return idb('readonly', st => st.get(key)).catch(() => undefined);
+}
+
+function putVid(key, blob) {
+  return idb('readwrite', st => st.put(blob, key)).catch(() => { S.vids[key] = blob; });
+}
+
+function ytApi() {
+  if (S.ytApi) return S.ytApi;
+  S.ytApi = new Promise((ok, no) => {
+    if (window.YT && window.YT.Player) { ok(); return; }
+    const stop = setTimeout(() => { S.ytApi = null; no(); }, 15000);
+    window.onYouTubeIframeAPIReady = () => { clearTimeout(stop); ok(); };
+    const s = document.createElement('script');
+    s.src = 'https://www.youtube.com/iframe_api';
+    s.onerror = () => { clearTimeout(stop); S.ytApi = null; no(); };
+    document.head.appendChild(s);
+  });
+  return S.ytApi;
+}
+
+function reveal(back, it) {
+  const front = S.front;
+  const ms = Math.round(S.conf.fade * 1000);
+  layer(back).style.transitionDuration = S.conf.fade + 's';
+  layer(front).style.transitionDuration = S.conf.fade + 's';
+  layer(back).classList.add('on');
+  layer(front).classList.remove('on');
+  S.front = back;
+  S.current = it.label;
+  S.shownKey = it.key;
+  S.failRun = 0;
+  const t = S.token;
+  setTimeout(() => { if (S.front === back && t === S.token) clearLayer(front); }, ms + 100);
+}
+
+function clearLayer(n) {
+  const p = S.ytOf[n];
+  if (p) { try { p.destroy(); } catch (e) {} S.ytOf[n] = null; }
+  const v = layer(n).querySelector('video');
+  if (v) { try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} }
+  if (S.urlOf[n]) { URL.revokeObjectURL(S.urlOf[n]); S.urlOf[n] = ''; }
+  layer(n).classList.remove('on');
+  layer(n).innerHTML = '';
+}
+
+function fail(t) {
+  if (t !== S.token) return;
+  S.failRun++;
+  const wait = S.failRun >= S.items.length ? 30000 : 1000;
+  if (wait === 30000 && !S.bigErr && S.dlWant.length) say('영상을 TV에 받는 중입니다. 처음 한 번만 기다리면 됩니다.');
+  S.timer = setTimeout(next, wait);
+}
+
+function getImg(it) {
+  if (S.cache[it.key]) return Promise.resolve(S.cache[it.key]);
+  return call('getImage', S.tv, S.key, it.src).then(r => {
+    if (!r.ok) throw new Error(r.error);
+    S.cache[it.key] = r.data;
+    return r.data;
+  });
+}
+
+function prefetch() {
+  for (let i = 1; i < S.items.length; i++) {
+    const it = S.items[(S.idx + i) % S.items.length];
+    if (it.kind === 'image') { if (!S.cache[it.key]) getImg(it).catch(() => {}); return; }
+  }
+}
+
+boot();
+</script>
+
+</body>
+</html>
